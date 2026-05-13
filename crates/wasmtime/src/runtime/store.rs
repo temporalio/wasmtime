@@ -103,7 +103,7 @@ use crate::{BreakpointState, DebugHandler, FrameDataCache};
 use crate::{Engine, Module, Val, ValRaw, module::ModuleRegistry};
 #[cfg(feature = "gc")]
 use crate::{ExnRef, Rooted};
-use crate::{Global, Instance, Table};
+use crate::{Global, HeapType, Instance, Table};
 use core::convert::Infallible;
 use core::fmt;
 use core::marker;
@@ -112,7 +112,7 @@ use core::num::NonZeroU64;
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use wasmtime_environ::{DefinedGlobalIndex, DefinedTableIndex, EntityRef, TripleExt};
+use wasmtime_environ::{DefinedGlobalIndex, DefinedTableIndex, EntityRef, FuncIndex, TripleExt};
 
 mod context;
 pub use self::context::*;
@@ -201,6 +201,131 @@ mod gc;
 pub struct Store<T: 'static> {
     // for comments about `ManuallyDrop`, see `Store::into_data`
     inner: ManuallyDrop<Box<StoreInner<T>>>,
+}
+
+/// Serializable-shaped snapshot data for an inactive [`Store`].
+///
+/// This is an experimental snapshot API added in this Wasmtime checkout. It
+/// is intentionally limited to state that can be reconstructed in a
+/// freshly-instantiated store at an embedder-controlled quiescent point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreSnapshot {
+    /// Linear memories in Wasmtime's store enumeration order.
+    pub memories: Vec<MemorySnapshot>,
+    /// Globals in Wasmtime's store enumeration order.
+    pub globals: Vec<GlobalSnapshot>,
+    /// Tables in Wasmtime's store enumeration order.
+    pub tables: Vec<TableSnapshot>,
+}
+
+/// Snapshot of one unshared linear memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemorySnapshot {
+    /// Position of this memory in the snapshot's memory list.
+    pub memory_index: u32,
+    /// Current memory length in WebAssembly pages.
+    pub current_pages: u64,
+    /// Page size in bytes for this memory.
+    pub page_size: u64,
+    /// Pages with at least one non-zero byte.
+    pub nonzero_pages: Vec<MemoryPageSnapshot>,
+}
+
+/// Snapshot of one non-zero memory page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryPageSnapshot {
+    /// Page offset within the containing memory.
+    pub page_index: u64,
+    /// Full page bytes, except possibly for a final short page.
+    pub bytes: Vec<u8>,
+}
+
+/// Snapshot of one primitive or null-reference global.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalSnapshot {
+    /// Position of this global in the snapshot's global list.
+    pub global_index: u32,
+    /// Whether Wasm declared this global as mutable.
+    pub mutable: bool,
+    /// Captured global value.
+    pub value: GlobalSnapshotValue,
+}
+
+/// Serializable subset of Wasmtime global values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GlobalSnapshotValue {
+    /// An `i32` global value.
+    I32(i32),
+    /// An `i64` global value.
+    I64(i64),
+    /// Raw bits of an `f32` global value.
+    F32(u32),
+    /// Raw bits of an `f64` global value.
+    F64(u64),
+    /// Raw bits of a `v128` global value.
+    V128(u128),
+    /// A null function reference.
+    NullFuncRef,
+    /// A null external reference.
+    NullExternRef,
+    /// A null `anyref`.
+    NullAnyRef,
+    /// A null exception reference.
+    NullExnRef,
+    /// A null continuation reference.
+    NullContRef,
+}
+
+/// Snapshot of one table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSnapshot {
+    /// Position of this table in the snapshot's table list.
+    pub table_index: u32,
+    /// Top-level element kind for this table.
+    pub element_type: TableSnapshotElementType,
+    /// Captured table elements.
+    pub elements: Vec<TableSnapshotElement>,
+}
+
+/// Serializable table element type used by store snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableSnapshotElementType {
+    /// A function reference table.
+    FuncRef,
+    /// An external reference table.
+    ExternRef,
+    /// An internal Wasm GC reference table.
+    AnyRef,
+    /// An exception reference table.
+    ExnRef,
+    /// A continuation reference table.
+    ContRef,
+}
+
+/// Serializable subset of table elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableSnapshotElement {
+    /// A null function reference.
+    NullFuncRef,
+    /// A non-null function reference owned by the same instantiated graph.
+    FuncRef(FuncRefSnapshot),
+    /// A null external reference.
+    NullExternRef,
+    /// A null `anyref`.
+    NullAnyRef,
+    /// A null exception reference.
+    NullExnRef,
+    /// A null continuation reference.
+    NullContRef,
+}
+
+/// Same-store function identity for a non-null function table entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuncRefSnapshot {
+    /// Position of the owning non-dummy instance in store enumeration order.
+    pub instance_index: u32,
+    /// Module function index within the owning instance.
+    pub function_index: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -850,6 +975,229 @@ impl<T> Store<T> {
     #[inline]
     pub fn data_mut(&mut self) -> &mut T {
         self.inner.data_mut()
+    }
+
+    /// Capture memory, primitive global values, and table sizes for this store.
+    ///
+    /// This method is only sound to use when the embedder knows no WebAssembly
+    /// frame is active and no host-owned resources need to be preserved by
+    /// Wasmtime. It rejects shared memories and non-null reference globals.
+    pub fn snapshot(&mut self) -> Result<StoreSnapshot> {
+        let memories = snapshot_unshared_memories(&self.inner)?;
+        let mut memory_snapshots = Vec::with_capacity(memories.len());
+        for (memory_index, memory) in memories.iter().enumerate() {
+            let page_size = memory.page_size(&*self);
+            let page_size_usize = usize::try_from(page_size)?;
+            if page_size_usize == 0 {
+                bail!("cannot snapshot a memory with zero-sized pages");
+            }
+
+            let mut nonzero_pages = Vec::new();
+            for (page_index, page) in memory.data(&*self).chunks(page_size_usize).enumerate() {
+                if page.iter().any(|byte| *byte != 0) {
+                    nonzero_pages.push(MemoryPageSnapshot {
+                        page_index: u64::try_from(page_index)?,
+                        bytes: page.to_vec(),
+                    });
+                }
+            }
+
+            memory_snapshots.push(MemorySnapshot {
+                memory_index: u32::try_from(memory_index)?,
+                current_pages: memory.size(&*self),
+                page_size,
+                nonzero_pages,
+            });
+        }
+
+        let mut global_handles = Vec::new();
+        self.inner
+            .for_each_global(|_store, global| global_handles.push(global));
+        let mut globals = Vec::with_capacity(global_handles.len());
+        for (global_index, global) in global_handles.into_iter().enumerate() {
+            let ty = global.ty(&*self);
+            globals.push(GlobalSnapshot {
+                global_index: u32::try_from(global_index)?,
+                mutable: matches!(ty.mutability(), crate::Mutability::Var),
+                value: snapshot_global_value(global.get(&mut *self))?,
+            });
+        }
+
+        let table_handles = snapshot_table_handles(&self.inner);
+        let mut tables = Vec::with_capacity(table_handles.len());
+        for (table_index, table_handle) in table_handles.into_iter().enumerate() {
+            let table = Table::from_raw(
+                StoreInstanceId::new(self.inner.id(), table_handle.instance),
+                table_handle.table,
+            );
+            let element_type =
+                snapshot_table_element_type(table.ty(&*self).element().heap_type().top())?;
+            let elements =
+                snapshot_table_elements(&mut self.inner, table_index, table_handle, element_type)?;
+            tables.push(TableSnapshot {
+                table_index: u32::try_from(table_index)?,
+                element_type,
+                elements,
+            });
+        }
+
+        Ok(StoreSnapshot {
+            memories: memory_snapshots,
+            globals,
+            tables,
+        })
+    }
+
+    /// Restore state captured by [`Store::snapshot`] into this store.
+    ///
+    /// The destination store must be a fresh instantiation of the same compiled
+    /// WebAssembly component or module graph. This grows memories when needed,
+    /// but fails if the fresh instance has already grown past the snapshot.
+    pub fn restore_snapshot(&mut self, snapshot: &StoreSnapshot) -> Result<()> {
+        let memories = snapshot_unshared_memories(&self.inner)?;
+        if memories.len() != snapshot.memories.len() {
+            bail!(
+                "snapshot memory count mismatch: snapshot has {}, store has {}",
+                snapshot.memories.len(),
+                memories.len()
+            );
+        }
+
+        for (memory_index, (memory, snapshot)) in
+            memories.iter().zip(snapshot.memories.iter()).enumerate()
+        {
+            if usize::try_from(snapshot.memory_index)? != memory_index {
+                bail!(
+                    "snapshot memory index mismatch: expected {memory_index}, found {}",
+                    snapshot.memory_index
+                );
+            }
+
+            let page_size = memory.page_size(&*self);
+            if page_size != snapshot.page_size {
+                bail!(
+                    "snapshot memory page size mismatch at memory {memory_index}: snapshot has {}, store has {page_size}",
+                    snapshot.page_size
+                );
+            }
+
+            let current_pages = memory.size(&*self);
+            if current_pages > snapshot.current_pages {
+                bail!(
+                    "cannot restore memory {memory_index}: fresh store has {current_pages} pages but snapshot has {}",
+                    snapshot.current_pages
+                );
+            }
+            if current_pages < snapshot.current_pages {
+                memory.grow(&mut *self, snapshot.current_pages - current_pages)?;
+            }
+
+            let page_size_usize = usize::try_from(snapshot.page_size)?;
+            let data = memory.data_mut(&mut *self);
+            data.fill(0);
+            for page in &snapshot.nonzero_pages {
+                if page.page_index >= snapshot.current_pages {
+                    bail!(
+                        "snapshot memory {memory_index} contains page {} outside {} pages",
+                        page.page_index,
+                        snapshot.current_pages
+                    );
+                }
+                if page.bytes.len() > page_size_usize {
+                    bail!(
+                        "snapshot memory {memory_index} page {} is larger than the memory page size",
+                        page.page_index
+                    );
+                }
+                let start = usize::try_from(page.page_index)?
+                    .checked_mul(page_size_usize)
+                    .context("snapshot memory page offset overflow")?;
+                let end = start
+                    .checked_add(page.bytes.len())
+                    .context("snapshot memory page end overflow")?;
+                data.get_mut(start..end)
+                    .context("snapshot memory page range is out of bounds")?
+                    .copy_from_slice(&page.bytes);
+            }
+        }
+
+        let mut global_handles = Vec::new();
+        self.inner
+            .for_each_global(|_store, global| global_handles.push(global));
+        if global_handles.len() != snapshot.globals.len() {
+            bail!(
+                "snapshot global count mismatch: snapshot has {}, store has {}",
+                snapshot.globals.len(),
+                global_handles.len()
+            );
+        }
+        for (global_index, (global, snapshot)) in global_handles
+            .into_iter()
+            .zip(snapshot.globals.iter())
+            .enumerate()
+        {
+            if usize::try_from(snapshot.global_index)? != global_index {
+                bail!(
+                    "snapshot global index mismatch: expected {global_index}, found {}",
+                    snapshot.global_index
+                );
+            }
+
+            let current = snapshot_global_value(global.get(&mut *self))?;
+            if current == snapshot.value {
+                continue;
+            }
+            if !snapshot.mutable {
+                bail!("immutable global {global_index} differs from snapshot");
+            }
+            global.set(&mut *self, snapshot.value.to_val())?;
+        }
+
+        let table_handles = snapshot_table_handles(&self.inner);
+        if table_handles.len() != snapshot.tables.len() {
+            bail!(
+                "snapshot table count mismatch: snapshot has {}, store has {}",
+                snapshot.tables.len(),
+                table_handles.len()
+            );
+        }
+        for (table_index, (table_handle, snapshot)) in table_handles
+            .into_iter()
+            .zip(snapshot.tables.iter())
+            .enumerate()
+        {
+            if usize::try_from(snapshot.table_index)? != table_index {
+                bail!(
+                    "snapshot table index mismatch: expected {table_index}, found {}",
+                    snapshot.table_index
+                );
+            }
+
+            let table = Table::from_raw(
+                StoreInstanceId::new(self.inner.id(), table_handle.instance),
+                table_handle.table,
+            );
+            let element_type =
+                snapshot_table_element_type(table.ty(&*self).element().heap_type().top())?;
+            if element_type != snapshot.element_type {
+                bail!(
+                    "snapshot table element type mismatch at table {table_index}: snapshot has {:?}, store has {:?}",
+                    snapshot.element_type,
+                    element_type
+                );
+            }
+
+            let current_elements = table.size(&*self);
+            if current_elements != u64::try_from(snapshot.elements.len())? {
+                bail!(
+                    "snapshot table size mismatch at table {table_index}: snapshot has {}, store has {current_elements}",
+                    snapshot.elements.len()
+                );
+            }
+            restore_table_elements(&mut self.inner, table_index, table_handle, snapshot)?;
+        }
+
+        Ok(())
     }
 
     fn run_manual_drop_routines(&mut self) {
@@ -1581,6 +1929,344 @@ impl<T> StoreInner<T> {
             );
         }
         Ok((limiter, store))
+    }
+}
+
+fn snapshot_unshared_memories(store: &StoreOpaque) -> Result<Vec<crate::Memory>> {
+    let mut memories = Vec::new();
+    for memory in store.all_memories() {
+        match memory {
+            ExportMemory::Unshared(memory) => memories.push(memory),
+            ExportMemory::Shared(..) => {
+                bail!("cannot snapshot a store containing shared memories");
+            }
+        }
+    }
+    Ok(memories)
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotTableHandle {
+    instance: InstanceId,
+    table: DefinedTableIndex,
+}
+
+fn snapshot_table_handles(store: &StoreOpaque) -> Vec<SnapshotTableHandle> {
+    let mut tables = Vec::new();
+    for instance in store.instances.keys() {
+        for table in 0..store.instance(instance).env_module().num_defined_tables() {
+            tables.push(SnapshotTableHandle {
+                instance,
+                table: DefinedTableIndex::new(table),
+            });
+        }
+    }
+    tables
+}
+
+fn snapshot_real_instance_ids(store: &StoreOpaque) -> Vec<InstanceId> {
+    store
+        .instances
+        .iter()
+        .filter_map(|(id, instance)| match instance.kind {
+            StoreInstanceKind::Real { .. } => Some(id),
+            StoreInstanceKind::Dummy => None,
+        })
+        .collect()
+}
+
+fn snapshot_table_element_type(heap_type: HeapType) -> Result<TableSnapshotElementType> {
+    Ok(match heap_type {
+        HeapType::Func => TableSnapshotElementType::FuncRef,
+        HeapType::Extern => TableSnapshotElementType::ExternRef,
+        HeapType::Any => TableSnapshotElementType::AnyRef,
+        HeapType::Exn => TableSnapshotElementType::ExnRef,
+        HeapType::Cont => TableSnapshotElementType::ContRef,
+        other => bail!("cannot snapshot table with unsupported element type {other}"),
+    })
+}
+
+fn snapshot_null_table_element(element_type: TableSnapshotElementType) -> TableSnapshotElement {
+    match element_type {
+        TableSnapshotElementType::FuncRef => TableSnapshotElement::NullFuncRef,
+        TableSnapshotElementType::ExternRef => TableSnapshotElement::NullExternRef,
+        TableSnapshotElementType::AnyRef => TableSnapshotElement::NullAnyRef,
+        TableSnapshotElementType::ExnRef => TableSnapshotElement::NullExnRef,
+        TableSnapshotElementType::ContRef => TableSnapshotElement::NullContRef,
+    }
+}
+
+fn snapshot_table_elements(
+    store: &mut StoreOpaque,
+    table_index: usize,
+    table_handle: SnapshotTableHandle,
+    element_type: TableSnapshotElementType,
+) -> Result<Vec<TableSnapshotElement>> {
+    let table_element_type = {
+        let mut instance = store.instance_mut(table_handle.instance);
+        instance
+            .as_mut()
+            .get_defined_table(table_handle.table)
+            .element_type()
+    };
+    let table_size = {
+        let mut instance = store.instance_mut(table_handle.instance);
+        instance
+            .as_mut()
+            .get_defined_table(table_handle.table)
+            .size()
+    };
+    let table_size_u64 = u64::try_from(table_size)?;
+
+    match table_element_type {
+        vm::TableElementType::Func => {
+            let func_refs = {
+                let (mut instance, registry) =
+                    store.instance_and_module_registry_mut(table_handle.instance);
+                let table = instance.as_mut().get_defined_table_with_lazy_init(
+                    registry,
+                    table_handle.table,
+                    0..table_size_u64,
+                );
+                let mut func_refs = Vec::with_capacity(table_size);
+                for element_index in 0..table_size_u64 {
+                    func_refs.push(table.get_func(element_index)?);
+                }
+                func_refs
+            };
+
+            let mut elements = Vec::with_capacity(func_refs.len());
+            for (element_index, func_ref) in func_refs.into_iter().enumerate() {
+                elements.push(match func_ref {
+                    None => TableSnapshotElement::NullFuncRef,
+                    Some(func_ref) => TableSnapshotElement::FuncRef(
+                        snapshot_find_func_ref(store, func_ref).with_context(|| {
+                            format!("cannot snapshot table {table_index} element {element_index}")
+                        })?,
+                    ),
+                });
+            }
+            Ok(elements)
+        }
+        vm::TableElementType::GcRef => {
+            let null_element = snapshot_null_table_element(element_type);
+            let has_non_null = {
+                let mut instance = store.instance_mut(table_handle.instance);
+                let table = instance.as_mut().get_defined_table(table_handle.table);
+                let mut has_non_null = None;
+                for element_index in 0..table_size_u64 {
+                    if table.get_gc_ref(element_index)?.is_some() {
+                        has_non_null = Some(element_index);
+                        break;
+                    }
+                }
+                has_non_null
+            };
+            if let Some(element_index) = has_non_null {
+                bail!(
+                    "cannot snapshot non-null reference in table {table_index} element {element_index}"
+                );
+            }
+            Ok(vec![null_element; table_size])
+        }
+        vm::TableElementType::Cont => {
+            let has_non_null = {
+                let mut instance = store.instance_mut(table_handle.instance);
+                let table = instance.as_mut().get_defined_table(table_handle.table);
+                let mut has_non_null = None;
+                for element_index in 0..table_size_u64 {
+                    if table.get_cont(element_index)?.is_some() {
+                        has_non_null = Some(element_index);
+                        break;
+                    }
+                }
+                has_non_null
+            };
+            if let Some(element_index) = has_non_null {
+                bail!(
+                    "cannot snapshot non-null continuation in table {table_index} element {element_index}"
+                );
+            }
+            Ok(vec![TableSnapshotElement::NullContRef; table_size])
+        }
+    }
+}
+
+fn snapshot_find_func_ref(
+    store: &mut StoreOpaque,
+    target: NonNull<VMFuncRef>,
+) -> Result<FuncRefSnapshot> {
+    let instances = snapshot_real_instance_ids(store);
+    for (instance_index, instance_id) in instances.into_iter().enumerate() {
+        let functions = store
+            .instance(instance_id)
+            .env_module()
+            .functions
+            .iter()
+            .filter_map(|(function_index, function)| {
+                function.is_escaping().then_some(function_index)
+            })
+            .collect::<Vec<_>>();
+        for function_index in functions {
+            let (mut instance, registry) = store.instance_and_module_registry_mut(instance_id);
+            if instance
+                .as_mut()
+                .get_func_ref(registry, function_index)
+                .is_some_and(|func_ref| func_ref == target)
+            {
+                return Ok(FuncRefSnapshot {
+                    instance_index: u32::try_from(instance_index)?,
+                    function_index: u32::try_from(function_index.index())?,
+                });
+            }
+        }
+    }
+
+    bail!("funcref is not owned by a non-dummy store instance")
+}
+
+fn restore_table_elements(
+    store: &mut StoreOpaque,
+    table_index: usize,
+    table_handle: SnapshotTableHandle,
+    snapshot: &TableSnapshot,
+) -> Result<()> {
+    match snapshot.element_type {
+        TableSnapshotElementType::FuncRef => {
+            let mut func_refs = Vec::with_capacity(snapshot.elements.len());
+            for (element_index, element) in snapshot.elements.iter().enumerate() {
+                func_refs.push(match element {
+                    TableSnapshotElement::NullFuncRef => None,
+                    TableSnapshotElement::FuncRef(func_ref) => {
+                        Some(snapshot_resolve_func_ref(store, *func_ref).with_context(|| {
+                            format!(
+                                "cannot restore table {table_index} element {element_index}"
+                            )
+                        })?)
+                    }
+                    other => bail!(
+                        "snapshot table {table_index} element {element_index} has mismatched element {:?}",
+                        other
+                    ),
+                });
+            }
+
+            let (mut instance, _registry) =
+                store.instance_and_module_registry_mut(table_handle.instance);
+            let table = instance.as_mut().get_defined_table(table_handle.table);
+            for (element_index, func_ref) in func_refs.into_iter().enumerate() {
+                table.set_func(u64::try_from(element_index)?, func_ref)?;
+            }
+        }
+        TableSnapshotElementType::ExternRef
+        | TableSnapshotElementType::AnyRef
+        | TableSnapshotElementType::ExnRef => {
+            let expected = snapshot_null_table_element(snapshot.element_type);
+            for (element_index, element) in snapshot.elements.iter().enumerate() {
+                if *element != expected {
+                    bail!(
+                        "snapshot table {table_index} element {element_index} has unsupported non-null reference"
+                    );
+                }
+            }
+
+            let (gc_store, mut instance) =
+                store.optional_gc_store_and_instance_mut(table_handle.instance);
+            let table = instance.as_mut().get_defined_table(table_handle.table);
+            table.fill_gc_ref(gc_store, 0, None, u64::try_from(snapshot.elements.len())?)?;
+        }
+        TableSnapshotElementType::ContRef => {
+            for (element_index, element) in snapshot.elements.iter().enumerate() {
+                if *element != TableSnapshotElement::NullContRef {
+                    bail!(
+                        "snapshot table {table_index} element {element_index} has unsupported non-null continuation"
+                    );
+                }
+            }
+
+            let mut instance = store.instance_mut(table_handle.instance);
+            let table = instance.as_mut().get_defined_table(table_handle.table);
+            table.fill_cont(0, None, u64::try_from(snapshot.elements.len())?)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn snapshot_resolve_func_ref(
+    store: &mut StoreOpaque,
+    snapshot: FuncRefSnapshot,
+) -> Result<NonNull<VMFuncRef>> {
+    let instances = snapshot_real_instance_ids(store);
+    let instance_index = usize::try_from(snapshot.instance_index)?;
+    let instance_id = *instances.get(instance_index).with_context(|| {
+        format!(
+            "snapshot references missing instance {}",
+            snapshot.instance_index
+        )
+    })?;
+    let function_index = FuncIndex::new(usize::try_from(snapshot.function_index)?);
+    if function_index.index() >= store.instance(instance_id).env_module().functions.len() {
+        bail!(
+            "snapshot references missing function {} in instance {}",
+            snapshot.function_index,
+            snapshot.instance_index
+        );
+    }
+    if !store.instance(instance_id).env_module().functions[function_index].is_escaping() {
+        bail!(
+            "snapshot references non-escaping function {} in instance {}",
+            snapshot.function_index,
+            snapshot.instance_index
+        );
+    }
+
+    let (mut instance, registry) = store.instance_and_module_registry_mut(instance_id);
+    instance
+        .as_mut()
+        .get_func_ref(registry, function_index)
+        .with_context(|| {
+            format!(
+                "snapshot references reserved function {} in instance {}",
+                snapshot.function_index, snapshot.instance_index
+            )
+        })
+}
+
+fn snapshot_global_value(value: Val) -> Result<GlobalSnapshotValue> {
+    Ok(match value {
+        Val::I32(value) => GlobalSnapshotValue::I32(value),
+        Val::I64(value) => GlobalSnapshotValue::I64(value),
+        Val::F32(value) => GlobalSnapshotValue::F32(value),
+        Val::F64(value) => GlobalSnapshotValue::F64(value),
+        Val::V128(value) => GlobalSnapshotValue::V128(value.as_u128()),
+        Val::FuncRef(None) => GlobalSnapshotValue::NullFuncRef,
+        Val::FuncRef(Some(_)) => bail!("cannot snapshot a non-null funcref global"),
+        Val::ExternRef(None) => GlobalSnapshotValue::NullExternRef,
+        Val::ExternRef(Some(_)) => bail!("cannot snapshot a non-null externref global"),
+        Val::AnyRef(None) => GlobalSnapshotValue::NullAnyRef,
+        Val::AnyRef(Some(_)) => bail!("cannot snapshot a non-null anyref global"),
+        Val::ExnRef(None) => GlobalSnapshotValue::NullExnRef,
+        Val::ExnRef(Some(_)) => bail!("cannot snapshot a non-null exnref global"),
+        Val::ContRef(None) => GlobalSnapshotValue::NullContRef,
+        Val::ContRef(Some(_)) => bail!("cannot snapshot a non-null continuation global"),
+    })
+}
+
+impl GlobalSnapshotValue {
+    fn to_val(&self) -> Val {
+        match self {
+            Self::I32(value) => Val::I32(*value),
+            Self::I64(value) => Val::I64(*value),
+            Self::F32(value) => Val::F32(*value),
+            Self::F64(value) => Val::F64(*value),
+            Self::V128(value) => Val::V128((*value).into()),
+            Self::NullFuncRef => Val::FuncRef(None),
+            Self::NullExternRef => Val::ExternRef(None),
+            Self::NullAnyRef => Val::AnyRef(None),
+            Self::NullExnRef => Val::ExnRef(None),
+            Self::NullContRef => Val::ContRef(None),
+        }
     }
 }
 
@@ -3001,6 +3687,64 @@ impl core::ops::BitOr for Asyncness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Func, Ref, RefType, TableType};
+
+    #[test]
+    fn snapshot_restores_funcref_table_entries() -> Result<()> {
+        let engine = Engine::default();
+        let module = Module::new(
+            &engine,
+            r#"
+                (module
+                  (type $t (func (result i32)))
+                  (table (export "table") 2 funcref)
+                  (func $zero (result i32) i32.const 11)
+                  (func $one (result i32) i32.const 22)
+                  (elem (i32.const 0) func $zero)
+                  (elem declare func $one)
+                  (func (export "set_one")
+                    i32.const 1
+                    ref.func $one
+                    table.set)
+                  (func (export "call") (param i32) (result i32)
+                    local.get 0
+                    call_indirect (type $t)))
+            "#,
+        )?;
+
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[])?;
+        let set_one = instance.get_typed_func::<(), ()>(&mut store, "set_one")?;
+        set_one.call(&mut store, ())?;
+        let snapshot = store.snapshot()?;
+
+        let mut fresh_store = Store::new(&engine, ());
+        let fresh_instance = Instance::new(&mut fresh_store, &module, &[])?;
+        fresh_store.restore_snapshot(&snapshot)?;
+        let call = fresh_instance.get_typed_func::<i32, i32>(&mut fresh_store, "call")?;
+
+        assert_eq!(call.call(&mut fresh_store, 0)?, 11);
+        assert_eq!(call.call(&mut fresh_store, 1)?, 22);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rejects_unresolved_funcref_table_entries() -> Result<()> {
+        let engine = Engine::default();
+        let mut store = Store::new(&engine, ());
+        let table = Table::new(
+            &mut store,
+            TableType::new(RefType::FUNCREF, 1, None),
+            Ref::Func(None),
+        )?;
+        let func = Func::wrap(&mut store, || {});
+        table.set(&mut store, 0, Ref::Func(Some(func)))?;
+
+        let err = format!("{:?}", store.snapshot().unwrap_err());
+
+        assert!(err.contains("funcref is not owned"), "{err}");
+        Ok(())
+    }
 
     struct FuelTank {
         pub consumed_fuel: i64,

@@ -104,7 +104,9 @@ pub use resources::*;
 #[cfg(all(feature = "async", feature = "call-hook"))]
 pub use store::CallHookHandler;
 pub use store::{
-    AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, UpdateDeadline,
+    AsContext, AsContextMut, CallHook, FuncRefSnapshot, GlobalSnapshot, GlobalSnapshotValue,
+    MemoryPageSnapshot, MemorySnapshot, Store, StoreContext, StoreContextMut, StoreSnapshot,
+    TableSnapshot, TableSnapshotElement, TableSnapshotElementType, UpdateDeadline,
 };
 pub use trap::*;
 pub use types::*;

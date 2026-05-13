@@ -130,6 +130,16 @@ impl<'a> HostResourceTables<'a> {
             .resource_lift_borrow(TypedResourceIndex::Host(idx))
     }
 
+    pub fn host_resource_rep(&mut self, idx: HostResourceIndex) -> Result<u32> {
+        let (idx, _) = self.validate_host_index(idx, false)?;
+        self.tables.resource_rep(TypedResourceIndex::Host(idx))
+    }
+
+    pub fn set_host_resource_rep(&mut self, idx: HostResourceIndex, new_rep: u32) -> Result<()> {
+        let (idx, _) = self.validate_host_index(idx, false)?;
+        self.tables.host_table.set_host_resource_rep(idx, new_rep)
+    }
+
     /// Lowers an `own` resource to be owned by the host.
     ///
     /// This returns a new index into the host's set of resource tables which

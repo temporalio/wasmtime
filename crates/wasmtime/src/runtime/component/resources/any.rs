@@ -139,6 +139,20 @@ impl ResourceAny {
         self.owned
     }
 
+    /// Returns the raw component resource representation.
+    pub fn resource_rep(&self, mut store: impl AsContextMut) -> Result<u32> {
+        let store = store.as_context_mut();
+        store.0.validate_sync_call()?;
+        HostResourceTables::new_host(store.0).host_resource_rep(self.idx)
+    }
+
+    /// Replaces the raw component resource representation.
+    pub fn set_resource_rep(&self, mut store: impl AsContextMut, rep: u32) -> Result<()> {
+        let store = store.as_context_mut();
+        store.0.validate_sync_call()?;
+        HostResourceTables::new_host(store.0).set_host_resource_rep(self.idx, rep)
+    }
+
     /// Destroy this resource and release any state associated with it.
     ///
     /// This is required to be called (or the async version) for all instances

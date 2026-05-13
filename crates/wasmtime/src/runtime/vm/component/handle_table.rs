@@ -212,6 +212,19 @@ impl HandleTable {
         }
     }
 
+    pub fn set_host_resource_rep(&mut self, idx: u32, new_rep: u32) -> Result<()> {
+        match self.get_mut(idx)? {
+            Slot::ResourceOwn { resource, .. } | Slot::ResourceBorrow { resource, .. } => {
+                match resource {
+                    TypedResource::Host(rep) => *rep = new_rep,
+                    TypedResource::Component { .. } => bail!("resource is not host-owned"),
+                }
+                Ok(())
+            }
+            _ => bail!("index is not a resource"),
+        }
+    }
+
     /// Accesses the "rep" of the resource pointed to by `idx` as part of a
     /// lending operation.
     ///
